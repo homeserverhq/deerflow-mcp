@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+MCPImplementationPlan.md
+MCPServerFullSpecifications.md
+QuickReference.md
+src/__init*

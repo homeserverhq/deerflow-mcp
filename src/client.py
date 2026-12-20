@@ -1,0 +1,857 @@
+import base64
+import datetime as dt
+import os
+import re
+from typing import Any, Optional
+
+import httpx
+
+
+# =============================================================================
+# Common Fields — post-response field filtering
+# =============================================================================
+#
+# Filtering is ALWAYS applied here, post-response, never via API query parameters.
+# "thread", "thread_state" and "thread_goal" use dedicated filter helpers below
+# because their primary identifier (title) is nested inside values/metadata.
+# =============================================================================
+
+COMMON_FIELDS: dict[str, set[str]] = {
+    "thread": {"thread_id", "status", "unread", "execution_status"},
+    "thread_history": {"checkpoint_id", "parent_checkpoint_id", "next"},
+    "thread_state": {"values", "next", "checkpoint_id", "parent_checkpoint_id"},
+    "thread_goal": {"objective", "status", "continuation_count", "max_continuations"},
+    "thread_branch": {"thread_id", "parent_thread_id", "branched_from_message_id"},
+    "run": {"run_id", "thread_id", "assistant_id", "status", "stop_reason", "total_tokens"},
+    "run_message": {"seq", "event_type", "category", "content"},
+    "run_event": {"seq", "event_type", "category"},
+    "feedback": {"feedback_id", "run_id", "rating"},
+    "workspace_changes": {"available", "summary", "files"},
+    "project": {"id", "name", "status"},
+    "project_thread": {"thread_id", "display_name"},
+    "thread_file_group": {"thread_id", "display_name", "files"},
+    "project_document": {
+        "id", "name", "size_bytes", "source_kind", "source_thread_id", "content_missing",
+    },
+    "trash_document": {
+        "id", "name", "size_bytes", "source_kind", "source_thread_id",
+    },
+}
+
+
+def _filter_fields(data: Any, common_set: set[str]) -> Any:
+    """Filter a dict or list of dicts to only the common field set.
+    Applied post-response — never touches the API request."""
+    if isinstance(data, dict):
+        return {k: v for k, v in data.items() if k in common_set}
+    if isinstance(data, list):
+        return [_filter_fields(item, common_set) for item in data]
+    return data
+
+
+def _filter_thread(data: Any) -> Any:
+    """Filter thread record(s); derives title and project_id into the common set."""
+    if isinstance(data, list):
+        return [_filter_thread(item) for item in data]
+    if not isinstance(data, dict):
+        return data
+    out = {k: v for k, v in data.items() if k in COMMON_FIELDS["thread"]}
+    values = data.get("values") or {}
+    if isinstance(values, dict):
+        out["title"] = values.get("title", "")
+    metadata = data.get("metadata") or {}
+    if isinstance(metadata, dict):
+        out["project_id"] = metadata.get("deerflow_project_id") or ""
+    return out
+
+
+def _filter_thread_state(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    values = data.get("values") or {}
+    title = values.get("title", "") if isinstance(values, dict) else ""
+    return {
+        "values": {"title": title},
+        "next": data.get("next", []),
+        "checkpoint_id": data.get("checkpoint_id"),
+        "parent_checkpoint_id": data.get("parent_checkpoint_id"),
+    }
+
+
+def _filter_goal(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    goal = data.get("goal")
+    if isinstance(goal, dict):
+        return {"goal": {k: v for k, v in goal.items() if k in COMMON_FIELDS["thread_goal"]}}
+    return data
+
+
+def _filter_branch(data: Any) -> Any:
+    if isinstance(data, dict):
+        return {k: v for k, v in data.items() if k in COMMON_FIELDS["thread_branch"]}
+    return data
+
+
+def _filter_run(data: Any) -> Any:
+    return _filter_fields(data, COMMON_FIELDS["run"])
+
+
+def _filter_thread_files(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    groups = data.get("groups", [])
+    return {
+        "groups": _filter_fields(groups, COMMON_FIELDS["thread_file_group"]),
+        "next_offset": data.get("next_offset"),
+        "truncated": data.get("truncated", False),
+    }
+
+
+# =============================================================================
+# Datetime helpers (boilerplate per spec — no covered endpoint takes a datetime)
+# =============================================================================
+
+def _normalize_datetime(value: str) -> str:
+    """Validate and convert ISO 8601 datetime with explicit UTC offset."""
+    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$', value):
+        parsed = dt.datetime.fromisoformat(value)
+        parsed = parsed.astimezone(dt.timezone.utc)
+        return parsed.strftime('%Y-%m-%d %H:%M:%S')
+    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', value):
+        raise ValueError(
+            f"Invalid datetime: {value}. Timezone offset is required. "
+            "Must use format: 2026-06-22T15:00:00-04:00"
+        )
+    return value
+
+
+def _denormalize_datetime(value: str) -> str:
+    """Convert UTC storage format back to ISO 8601 with timezone offset."""
+    if re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$', value):
+        parsed = dt.datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.strftime('%Y-%m-%dT%H:%M:%S+00:00')
+    return value
+
+
+def _denormalize_response(data: Any) -> Any:
+    """Recursively convert UTC datetime strings in responses back to ISO 8601."""
+    if isinstance(data, dict):
+        return {k: _denormalize_response(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_denormalize_response(item) for item in data]
+    if isinstance(data, str):
+        return _denormalize_datetime(data)
+    return data
+
+
+class DeerFlowAPIError(Exception):
+    """Error returned by the DeerFlow API."""
+
+    def __init__(self, status_code: int, detail: Any):
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(f"DeerFlow API error {status_code}: {detail}")
+
+
+class DeerFlowClient:
+    """Client for DeerFlow API with auth passthrough."""
+
+    def __init__(self, base_url: Optional[str] = None):
+        self.base_url = (base_url or os.getenv("DEERFLOW_BASE_URL", "")).rstrip("/")
+        if not self.base_url:
+            raise ValueError(
+                "DeerFlow URL required. Set DEERFLOW_BASE_URL env var "
+                "or pass base_url."
+            )
+
+    def _get_headers(self, api_key: Optional[str] = None, *, json_body: bool = True) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _normalize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate datetime strings in a request payload."""
+        return {
+            k: _normalize_datetime(v) if isinstance(v, str) else v
+            for k, v in payload.items()
+        }
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        api_key: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        json_body = "files" not in kwargs
+        headers = self._get_headers(api_key, json_body=json_body)
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.request(method, url, headers=headers, **kwargs)
+            if response.status_code >= 400:
+                try:
+                    body = response.json()
+                    detail = body.get("detail", body) if isinstance(body, dict) else body
+                except Exception:
+                    detail = response.text[:2000]
+                raise DeerFlowAPIError(response.status_code, detail)
+            if response.status_code == 204:
+                return {}
+            if not response.content:
+                return {}
+            if response.headers.get("content-type", "").startswith("application/json"):
+                return response.json()
+            return {"text": response.text}
+
+    async def get(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
+        return await self.request("GET", path, api_key, **kwargs)
+
+    async def post(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
+        return await self.request("POST", path, api_key, **kwargs)
+
+    async def put(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
+        return await self.request("PUT", path, api_key, **kwargs)
+
+    async def patch(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
+        return await self.request("PATCH", path, api_key, **kwargs)
+
+    async def delete(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
+        return await self.request("DELETE", path, api_key, **kwargs)
+
+    # =========================================================================
+    # System
+    # =========================================================================
+
+    async def check_server_status(self, api_key: Optional[str] = None) -> Any:
+        root = self.base_url[:-4] if self.base_url.endswith("/api") else self.base_url
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(f"{root}/health", headers=self._get_headers(api_key, json_body=False))
+            if response.status_code >= 400:
+                raise DeerFlowAPIError(response.status_code, response.text[:500])
+            return response.json()
+
+    # =========================================================================
+    # Threads
+    # =========================================================================
+
+    async def list_all_threads(
+        self,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+        query: str = "",
+        archived: str = "all",
+        project_id: str = "",
+        status: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Any:
+        payload: dict[str, Any] = {"limit": limit, "offset": offset}
+        if query:
+            payload["query"] = query
+        if archived == "archived":
+            payload["archived"] = True
+        elif archived == "unarchived":
+            payload["archived"] = False
+        if project_id:
+            payload["project_id"] = project_id
+        if status:
+            payload["status"] = status
+        data = await self.post("/threads/search", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_thread(data)
+        return _denormalize_response(data)
+
+    async def get_thread_by_id(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/threads/{thread_id}", api_key)
+        if not include_all_fields:
+            data = _filter_thread(data)
+        return _denormalize_response(data)
+
+    async def create_thread(
+        self,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post("/threads", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_thread(data)
+        return _denormalize_response(data)
+
+    async def update_thread(
+        self,
+        thread_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.patch(f"/threads/{thread_id}", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_thread(data)
+        return _denormalize_response(data)
+
+    async def delete_thread_by_id(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        return await self.delete(f"/threads/{thread_id}", api_key)
+
+    async def get_thread_state(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/threads/{thread_id}/state", api_key)
+        if not include_all_fields:
+            data = _filter_thread_state(data)
+        return _denormalize_response(data)
+
+    async def update_thread_state(
+        self,
+        thread_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/threads/{thread_id}/state", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_thread_state(data)
+        return _denormalize_response(data)
+
+    async def get_thread_history(
+        self,
+        thread_id: str,
+        limit: int = 10,
+        before: str = "",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        payload: dict[str, Any] = {"limit": limit}
+        if before:
+            payload["before"] = before
+        data = await self.post(f"/threads/{thread_id}/history", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["thread_history"])
+        return _denormalize_response(data)
+
+    async def branch_thread(
+        self,
+        thread_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/threads/{thread_id}/branches", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_branch(data)
+        return _denormalize_response(data)
+
+    async def get_thread_goal(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/threads/{thread_id}/goal", api_key)
+        if not include_all_fields:
+            data = _filter_goal(data)
+        return _denormalize_response(data)
+
+    async def set_thread_goal(
+        self,
+        thread_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.put(f"/threads/{thread_id}/goal", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_goal(data)
+        return _denormalize_response(data)
+
+    async def clear_thread_goal(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.delete(f"/threads/{thread_id}/goal", api_key)
+        if not include_all_fields:
+            data = _filter_goal(data)
+        return _denormalize_response(data)
+
+    async def move_thread(
+        self,
+        thread_id: str,
+        project_id: str = "",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(
+            f"/threads/{thread_id}/move",
+            api_key,
+            json={"project_id": project_id or None},
+        )
+        if not include_all_fields:
+            data = _filter_thread(data)
+        return _denormalize_response(data)
+
+    # =========================================================================
+    # Runs
+    # =========================================================================
+
+    async def list_all_runs(
+        self,
+        thread_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/threads/{thread_id}/runs", api_key)
+        if not include_all_fields:
+            data = _filter_run(data)
+        return _denormalize_response(data)
+
+    async def list_runs_page(
+        self,
+        thread_id: str,
+        limit: int = 50,
+        before_created_at: str = "",
+        before_run_id: str = "",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {"limit": limit}
+        if before_created_at:
+            params["before_created_at"] = before_created_at
+        if before_run_id:
+            params["before_run_id"] = before_run_id
+        data = await self.get(f"/threads/{thread_id}/runs/page", api_key, params=params)
+        if not include_all_fields and isinstance(data, dict):
+            data = {
+                **data,
+                "data": _filter_run(data.get("data", [])),
+            }
+        return _denormalize_response(data)
+
+    async def get_run_by_id(
+        self,
+        thread_id: str,
+        run_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/threads/{thread_id}/runs/{run_id}", api_key)
+        if not include_all_fields:
+            data = _filter_run(data)
+        return _denormalize_response(data)
+
+    async def create_run(
+        self,
+        thread_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/threads/{thread_id}/runs", api_key, json=self._normalize_payload(payload))
+        if not include_all_fields:
+            data = _filter_run(data)
+        return _denormalize_response(data)
+
+    async def cancel_run(
+        self,
+        thread_id: str,
+        run_id: str,
+        wait: bool = False,
+        action: str = "interrupt",
+        api_key: Optional[str] = None,
+    ) -> Any:
+        result = await self.post(
+            f"/threads/{thread_id}/runs/{run_id}/cancel",
+            api_key,
+            params={"wait": wait, "action": action},
+        )
+        return {"cancelled": True, "thread_id": thread_id, "run_id": run_id, "action": action, "response": result}
+
+    async def list_run_messages(
+        self,
+        thread_id: str,
+        run_id: str,
+        limit: int = 50,
+        before_seq: int = 0,
+        after_seq: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {"limit": limit}
+        if before_seq:
+            params["before_seq"] = before_seq
+        if after_seq:
+            params["after_seq"] = after_seq
+        data = await self.get(f"/threads/{thread_id}/runs/{run_id}/messages", api_key, params=params)
+        if not include_all_fields and isinstance(data, dict):
+            data = {**data, "data": _filter_fields(data.get("data", []), COMMON_FIELDS["run_message"])}
+        return _denormalize_response(data)
+
+    async def list_run_messages_by_run_id(
+        self,
+        run_id: str,
+        limit: int = 50,
+        before_seq: int = 0,
+        after_seq: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {"limit": limit}
+        if before_seq:
+            params["before_seq"] = before_seq
+        if after_seq:
+            params["after_seq"] = after_seq
+        data = await self.get(f"/runs/{run_id}/messages", api_key, params=params)
+        if not include_all_fields and isinstance(data, dict):
+            data = {**data, "data": _filter_fields(data.get("data", []), COMMON_FIELDS["run_message"])}
+        return _denormalize_response(data)
+
+    async def list_run_events(
+        self,
+        thread_id: str,
+        run_id: str,
+        event_types: str = "",
+        task_id: str = "",
+        limit: int = 500,
+        after_seq: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {"limit": limit}
+        if event_types:
+            params["event_types"] = event_types
+        if task_id:
+            params["task_id"] = task_id
+        if after_seq:
+            params["after_seq"] = after_seq
+        data = await self.get(f"/threads/{thread_id}/runs/{run_id}/events", api_key, params=params)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["run_event"])
+        return _denormalize_response(data)
+
+    async def get_run_workspace_changes(
+        self,
+        thread_id: str,
+        run_id: str,
+        include_files: bool = True,
+        include_diff: bool = True,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params = {"include_files": include_files, "include_diff": include_diff}
+        data = await self.get(
+            f"/threads/{thread_id}/runs/{run_id}/workspace-changes", api_key, params=params
+        )
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["workspace_changes"])
+        return _denormalize_response(data)
+
+    async def get_run_feedback(
+        self,
+        run_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/runs/{run_id}/feedback", api_key)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["feedback"])
+        return _denormalize_response(data)
+
+    async def prepare_regenerate_run(
+        self,
+        thread_id: str,
+        message_id: str,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        data = await self.post(
+            f"/threads/{thread_id}/runs/regenerate/prepare",
+            api_key,
+            json={"message_id": message_id},
+        )
+        return _denormalize_response(data)
+
+    async def prepare_edit_regenerate_run(
+        self,
+        thread_id: str,
+        human_message_id: str,
+        replacement_text: str,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        data = await self.post(
+            f"/threads/{thread_id}/runs/edit-regenerate/prepare",
+            api_key,
+            json={"human_message_id": human_message_id, "replacement_text": replacement_text},
+        )
+        return _denormalize_response(data)
+
+    # =========================================================================
+    # Projects
+    # =========================================================================
+
+    async def list_all_projects(
+        self,
+        status: str = "all",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {}
+        if status in ("active", "archived"):
+            params["status"] = status
+        data = await self.get("/projects", api_key, params=params or None)
+        if not include_all_fields and isinstance(data, dict):
+            data = {**data, "projects": _filter_fields(data.get("projects", []), COMMON_FIELDS["project"])}
+        return _denormalize_response(data)
+
+    async def get_projects_config(self, api_key: Optional[str] = None) -> Any:
+        return await self.get("/projects/config", api_key)
+
+    async def get_project_by_id(
+        self,
+        project_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/projects/{project_id}", api_key)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project"])
+        return _denormalize_response(data)
+
+    async def create_project(
+        self,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post("/projects", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project"])
+        return _denormalize_response(data)
+
+    async def update_project(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.patch(f"/projects/{project_id}", api_key, json=payload)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project"])
+        return _denormalize_response(data)
+
+    async def delete_project_by_id(self, project_id: str, api_key: Optional[str] = None) -> Any:
+        return await self.delete(f"/projects/{project_id}", api_key)
+
+    async def archive_project(
+        self,
+        project_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/projects/{project_id}/archive", api_key)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project"])
+        return _denormalize_response(data)
+
+    async def restore_project(
+        self,
+        project_id: str,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/projects/{project_id}/restore", api_key)
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project"])
+        return _denormalize_response(data)
+
+    async def list_project_threads(
+        self,
+        project_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/projects/{project_id}/threads", api_key, params={"limit": limit, "offset": offset})
+        if not include_all_fields:
+            data = _filter_fields(data, COMMON_FIELDS["project_thread"])
+        return _denormalize_response(data)
+
+    async def list_project_thread_files(
+        self,
+        project_id: str,
+        offset: int = 0,
+        thread_limit: int = 20,
+        file_limit: int = 50,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params = {"offset": offset, "thread_limit": thread_limit, "file_limit": file_limit}
+        data = await self.get(f"/projects/{project_id}/thread-files", api_key, params=params)
+        if not include_all_fields:
+            data = _filter_thread_files(data)
+        return _denormalize_response(data)
+
+    # =========================================================================
+    # Project Documents
+    # =========================================================================
+
+    async def list_all_project_documents(
+        self,
+        project_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get(f"/projects/{project_id}/documents", api_key, params={"limit": limit, "offset": offset})
+        if not include_all_fields and isinstance(data, dict):
+            data = {
+                **data,
+                "documents": _filter_fields(data.get("documents", []), COMMON_FIELDS["project_document"]),
+            }
+        return _denormalize_response(data)
+
+    async def upload_project_document(
+        self,
+        project_id: str,
+        filename: str,
+        content: str,
+        name: str = "",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        form: dict[str, Any] = {}
+        if name:
+            form["name"] = name
+        files = {"file": (filename, content.encode("utf-8"), "application/octet-stream")}
+        data = await self.post(f"/projects/{project_id}/documents", api_key, files=files, data=form)
+        if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
+            data = {
+                **data,
+                "document": _filter_fields(data["document"], COMMON_FIELDS["project_document"]),
+            }
+        return _denormalize_response(data)
+
+    async def promote_thread_file_to_shelf(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.post(f"/projects/{project_id}/documents/from-thread", api_key, json=payload)
+        if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
+            data = {
+                **data,
+                "document": _filter_fields(data["document"], COMMON_FIELDS["project_document"]),
+            }
+        return _denormalize_response(data)
+
+    async def attach_project_document_to_thread(
+        self,
+        project_id: str,
+        document_id: str,
+        thread_id: str,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        data = await self.post(
+            f"/projects/{project_id}/documents/{document_id}/attach-to-thread/{thread_id}", api_key
+        )
+        return _denormalize_response(data)
+
+    async def get_project_document_content(
+        self,
+        project_id: str,
+        document_id: str,
+        download: bool = False,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        url = f"{self.base_url}/projects/{project_id}/documents/{document_id}/content"
+        headers = self._get_headers(api_key, json_body=False)
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.get(url, headers=headers, params={"download": download})
+            if response.status_code >= 400:
+                try:
+                    body = response.json()
+                    detail = body.get("detail", body) if isinstance(body, dict) else body
+                except Exception:
+                    detail = response.text[:2000]
+                raise DeerFlowAPIError(response.status_code, detail)
+            content_type = response.headers.get("content-type", "application/octet-stream")
+            is_text = content_type.startswith("text/") or "json" in content_type or "xml" in content_type
+            if is_text:
+                return {"content_type": content_type, "encoding": "text", "content": response.text}
+            return {
+                "content_type": content_type,
+                "encoding": "base64",
+                "content": base64.b64encode(response.content).decode("ascii"),
+            }
+
+    async def delete_project_document_by_id(
+        self,
+        project_id: str,
+        document_id: str,
+        api_key: Optional[str] = None,
+    ) -> Any:
+        return await self.delete(f"/projects/{project_id}/documents/{document_id}", api_key)
+
+    # =========================================================================
+    # Trash
+    # =========================================================================
+
+    async def list_all_trash_documents(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        data = await self.get("/trash/documents", api_key, params={"limit": limit, "offset": offset})
+        if not include_all_fields and isinstance(data, dict):
+            data = {
+                **data,
+                "documents": _filter_fields(data.get("documents", []), COMMON_FIELDS["trash_document"]),
+            }
+        return _denormalize_response(data)
+
+    async def restore_trash_document(
+        self,
+        document_id: str,
+        project_id: str = "",
+        api_key: Optional[str] = None,
+        include_all_fields: bool = False,
+    ) -> Any:
+        kwargs: dict[str, Any] = {}
+        if project_id:
+            kwargs["json"] = {"project_id": project_id}
+        data = await self.post(f"/trash/documents/{document_id}/restore", api_key, **kwargs)
+        if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
+            data = {
+                **data,
+                "document": _filter_fields(data["document"], COMMON_FIELDS["project_document"]),
+            }
+        return _denormalize_response(data)
+
+    async def purge_trash_document(self, document_id: str, api_key: Optional[str] = None) -> Any:
+        return await self.post(f"/trash/documents/{document_id}/purge", api_key)
+
+    async def empty_trash(self, api_key: Optional[str] = None) -> Any:
+        return await self.post("/trash/purge", api_key)
