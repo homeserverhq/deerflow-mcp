@@ -1284,7 +1284,7 @@ def main():
     """Run the MCP server."""
     if not os.getenv("DEERFLOW_BASE_URL"):
         print("ERROR: DEERFLOW_BASE_URL environment variable is required", file=sys.stderr)
-        print("Example: export DEERFLOW_BASE_URL=http://deerflow-gateway:8001/api", file=sys.stderr)
+        print("Example: export DEERFLOW_BASE_URL=http://deerflow-gateway:8001", file=sys.stderr)
         sys.exit(1)
 
     port_env = os.getenv("MCP_SERVER_PORT")

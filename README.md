@@ -29,10 +29,11 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `DEERFLOW_BASE_URL` | Yes | Docker-internal URL of the DeerFlow API (e.g. `http://deerflow-gateway:8001/api`) |
+| `DEERFLOW_BASE_URL` | Yes | Docker-internal URL of the DeerFlow API (e.g. `http://deerflow-gateway:8001`) |
 | `MCP_SERVER_PORT` | Yes | Port number the MCP server listens on |
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |
+| `DEERFLOW_PUBLIC_URL` | No | External-facing URL of your DeerFlow instance (e.g. `https://deerflow.example.com`). When set, generated URL fields and artifact URLs use this base instead of the internal `DEERFLOW_BASE_URL`. Falls back to `DEERFLOW_BASE_URL` if unset. |
 
 ## 📦 Installation & Local Development
 
@@ -43,7 +44,7 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
    ```
 3. Run the server:
    ```bash
-   export DEERFLOW_BASE_URL=http://deerflow-gateway:8001/api
+   export DEERFLOW_BASE_URL=http://deerflow-gateway:8001
    export MCP_SERVER_PORT=80
    python -m src.main
    ```
@@ -55,7 +56,7 @@ Build and run the server using Docker:
 ```bash
 docker build -t deerflow-mcp:latest .
 docker run -d --name deerflow-mcp \
-    -e DEERFLOW_BASE_URL="http://deerflow-gateway:8001/api" \
+    -e DEERFLOW_BASE_URL="http://deerflow-gateway:8001" \
     -e MCP_SERVER_PORT=80 \
     deerflow-mcp:latest
 ```

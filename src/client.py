@@ -3,6 +3,7 @@ import datetime as dt
 import os
 import re
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -17,24 +18,24 @@ import httpx
 # =============================================================================
 
 COMMON_FIELDS: dict[str, set[str]] = {
-    "thread": {"thread_id", "status", "unread", "execution_status"},
+    "thread": {"thread_id", "status", "unread", "execution_status", "url"},
     "thread_history": {"checkpoint_id", "parent_checkpoint_id", "next"},
     "thread_state": {"values", "next", "checkpoint_id", "parent_checkpoint_id"},
     "thread_goal": {"objective", "status", "continuation_count", "max_continuations"},
-    "thread_branch": {"thread_id", "parent_thread_id", "branched_from_message_id"},
-    "run": {"run_id", "thread_id", "assistant_id", "status", "stop_reason", "total_tokens"},
+    "thread_branch": {"thread_id", "parent_thread_id", "branched_from_message_id", "url", "parent_url"},
+    "run": {"run_id", "thread_id", "assistant_id", "status", "stop_reason", "total_tokens", "thread_url"},
     "run_message": {"seq", "event_type", "category", "content"},
     "run_event": {"seq", "event_type", "category"},
     "feedback": {"feedback_id", "run_id", "rating"},
     "workspace_changes": {"available", "summary", "files"},
-    "project": {"id", "name", "status"},
-    "project_thread": {"thread_id", "display_name"},
-    "thread_file_group": {"thread_id", "display_name", "files"},
+    "project": {"id", "name", "status", "url"},
+    "project_thread": {"thread_id", "display_name", "url"},
+    "thread_file_group": {"thread_id", "display_name", "files", "url"},
     "project_document": {
-        "id", "name", "size_bytes", "source_kind", "source_thread_id", "content_missing",
+        "id", "name", "size_bytes", "source_kind", "source_thread_id", "content_missing", "url",
     },
     "trash_document": {
-        "id", "name", "size_bytes", "source_kind", "source_thread_id",
+        "id", "name", "size_bytes", "source_kind", "source_thread_id", "url",
     },
 }
 
@@ -159,12 +160,144 @@ class DeerFlowClient:
     """Client for DeerFlow API with auth passthrough."""
 
     def __init__(self, base_url: Optional[str] = None):
-        self.base_url = (base_url or os.getenv("DEERFLOW_BASE_URL", "")).rstrip("/")
-        if not self.base_url:
+        raw = (base_url or os.getenv("DEERFLOW_BASE_URL", "")).strip().rstrip("/")
+        if not raw:
             raise ValueError(
                 "DeerFlow URL required. Set DEERFLOW_BASE_URL env var "
                 "or pass base_url."
             )
+        # DEERFLOW_BASE_URL is the gateway root (e.g. http://deerflow-gateway:8001).
+        # All DeerFlow API routes live under /api; tolerate a base URL that
+        # already carries the /api suffix so both forms work.
+        self.root_url = raw[:-4] if raw.endswith("/api") else raw
+        self.base_url = f"{self.root_url}/api"
+        # Public-facing URL used for generated links; falls back to the gateway root.
+        self.public_url = os.getenv("DEERFLOW_PUBLIC_URL", "").strip().rstrip("/") or self.root_url
+
+    # -------------------------------------------------------------------------
+    # Public URL helpers
+    # -------------------------------------------------------------------------
+
+    def _public_url(self, path: str) -> str:
+        return f"{self.public_url}{path}"
+
+    def _thread_url(self, thread_id: str, metadata: Optional[dict[str, Any]] = None) -> str:
+        agent_name = metadata.get("agent_name") if isinstance(metadata, dict) else None
+        encoded_thread = quote(str(thread_id), safe="")
+        if isinstance(agent_name, str) and agent_name:
+            return self._public_url(
+                f"/workspace/agents/{quote(agent_name, safe='')}/chats/{encoded_thread}"
+            )
+        return self._public_url(f"/workspace/chats/{encoded_thread}")
+
+    def _project_url(self, project_id: str) -> str:
+        return self._public_url(f"/workspace/projects/{quote(str(project_id), safe='')}")
+
+    def _absolutize_artifact_url(self, url: Any) -> Any:
+        if isinstance(url, str) and url.startswith("/") and not url.startswith("//"):
+            return self._public_url(url)
+        return url
+
+    def _replace_internal_urls(self, data: Any) -> Any:
+        """Rewrite any internal gateway URL found in response data to the public URL."""
+        if isinstance(data, dict):
+            return {k: self._replace_internal_urls(v) for k, v in data.items()}
+        if isinstance(data, list):
+            return [self._replace_internal_urls(item) for item in data]
+        if isinstance(data, str) and self.root_url and self.public_url != self.root_url:
+            return data.replace(self.root_url, self.public_url)
+        return data
+
+    def _add_thread_urls(self, data: Any) -> Any:
+        if isinstance(data, list):
+            return [self._add_thread_urls(item) for item in data]
+        if isinstance(data, dict) and data.get("thread_id"):
+            out = dict(data)
+            out["url"] = self._thread_url(out["thread_id"], out.get("metadata"))
+            return out
+        return data
+
+    def _add_branch_urls(self, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if out.get("thread_id"):
+            out["url"] = self._thread_url(out["thread_id"])
+        if out.get("parent_thread_id"):
+            out["parent_url"] = self._thread_url(out["parent_thread_id"])
+        return out
+
+    def _add_run_urls(self, data: Any) -> Any:
+        if isinstance(data, list):
+            return [self._add_run_urls(item) for item in data]
+        if isinstance(data, dict):
+            if "run_id" in data and "thread_id" in data and "status" in data and "assistant_id" in data:
+                out = dict(data)
+                out["thread_url"] = self._thread_url(out["thread_id"])
+                return out
+            return {k: self._add_run_urls(v) for k, v in data.items()}
+        return data
+
+    def _add_project_urls(self, data: Any) -> Any:
+        if isinstance(data, list):
+            return [self._add_project_urls(item) for item in data]
+        if isinstance(data, dict):
+            if "id" in data and "name" in data and "status" in data and "instructions" in data:
+                out = dict(data)
+                out["url"] = self._project_url(out["id"])
+                return out
+            return {k: self._add_project_urls(v) for k, v in data.items()}
+        return data
+
+    def _add_document_urls(self, data: Any, project_id: str) -> Any:
+        if not project_id or not isinstance(data, dict):
+            return data
+        url = self._project_url(project_id)
+        if isinstance(data.get("document"), dict):
+            return {**data, "document": {**data["document"], "url": url}}
+        if isinstance(data.get("documents"), list):
+            return {
+                **data,
+                "documents": [
+                    ({**d, "url": url} if isinstance(d, dict) else d)
+                    for d in data["documents"]
+                ],
+            }
+        return data
+
+    def _add_thread_file_urls(self, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        groups = []
+        for group in data.get("groups", []):
+            if not isinstance(group, dict):
+                groups.append(group)
+                continue
+            new_group = dict(group)
+            if new_group.get("thread_id"):
+                new_group["url"] = self._thread_url(new_group["thread_id"])
+            if isinstance(new_group.get("files"), list):
+                new_group["files"] = [
+                    {**f, "artifact_url": self._absolutize_artifact_url(f.get("artifact_url"))}
+                    if isinstance(f, dict) else f
+                    for f in new_group["files"]
+                ]
+            groups.append(new_group)
+        return {**data, "groups": groups}
+
+    def _add_trash_urls(self, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        url = self._public_url("/workspace/trash")
+        if isinstance(data.get("documents"), list):
+            return {
+                **data,
+                "documents": [
+                    ({**d, "url": url} if isinstance(d, dict) else d)
+                    for d in data["documents"]
+                ],
+            }
+        return data
 
     def _get_headers(self, api_key: Optional[str] = None, *, json_body: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -205,8 +338,8 @@ class DeerFlowClient:
             if not response.content:
                 return {}
             if response.headers.get("content-type", "").startswith("application/json"):
-                return response.json()
-            return {"text": response.text}
+                return self._replace_internal_urls(response.json())
+            return self._replace_internal_urls({"text": response.text})
 
     async def get(self, path: str, api_key: Optional[str] = None, **kwargs: Any) -> Any:
         return await self.request("GET", path, api_key, **kwargs)
@@ -228,9 +361,8 @@ class DeerFlowClient:
     # =========================================================================
 
     async def check_server_status(self, api_key: Optional[str] = None) -> Any:
-        root = self.base_url[:-4] if self.base_url.endswith("/api") else self.base_url
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(f"{root}/health", headers=self._get_headers(api_key, json_body=False))
+            response = await client.get(f"{self.root_url}/health", headers=self._get_headers(api_key, json_body=False))
             if response.status_code >= 400:
                 raise DeerFlowAPIError(response.status_code, response.text[:500])
             return response.json()
@@ -262,6 +394,7 @@ class DeerFlowClient:
         if status:
             payload["status"] = status
         data = await self.post("/threads/search", api_key, json=payload)
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_thread(data)
         return _denormalize_response(data)
@@ -273,6 +406,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/threads/{thread_id}", api_key)
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_thread(data)
         return _denormalize_response(data)
@@ -284,6 +418,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post("/threads", api_key, json=payload)
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_thread(data)
         return _denormalize_response(data)
@@ -296,6 +431,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.patch(f"/threads/{thread_id}", api_key, json=payload)
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_thread(data)
         return _denormalize_response(data)
@@ -354,6 +490,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post(f"/threads/{thread_id}/branches", api_key, json=payload)
+        data = self._add_branch_urls(data)
         if not include_all_fields:
             data = _filter_branch(data)
         return _denormalize_response(data)
@@ -404,6 +541,7 @@ class DeerFlowClient:
             api_key,
             json={"project_id": project_id or None},
         )
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_thread(data)
         return _denormalize_response(data)
@@ -419,6 +557,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/threads/{thread_id}/runs", api_key)
+        data = self._add_run_urls(data)
         if not include_all_fields:
             data = _filter_run(data)
         return _denormalize_response(data)
@@ -438,6 +577,7 @@ class DeerFlowClient:
         if before_run_id:
             params["before_run_id"] = before_run_id
         data = await self.get(f"/threads/{thread_id}/runs/page", api_key, params=params)
+        data = self._add_run_urls(data)
         if not include_all_fields and isinstance(data, dict):
             data = {
                 **data,
@@ -453,6 +593,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/threads/{thread_id}/runs/{run_id}", api_key)
+        data = self._add_run_urls(data)
         if not include_all_fields:
             data = _filter_run(data)
         return _denormalize_response(data)
@@ -465,6 +606,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post(f"/threads/{thread_id}/runs", api_key, json=self._normalize_payload(payload))
+        data = self._add_run_urls(data)
         if not include_all_fields:
             data = _filter_run(data)
         return _denormalize_response(data)
@@ -482,7 +624,14 @@ class DeerFlowClient:
             api_key,
             params={"wait": wait, "action": action},
         )
-        return {"cancelled": True, "thread_id": thread_id, "run_id": run_id, "action": action, "response": result}
+        return {
+            "cancelled": True,
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "action": action,
+            "thread_url": self._thread_url(thread_id),
+            "response": result,
+        }
 
     async def list_run_messages(
         self,
@@ -615,6 +764,7 @@ class DeerFlowClient:
         if status in ("active", "archived"):
             params["status"] = status
         data = await self.get("/projects", api_key, params=params or None)
+        data = self._add_project_urls(data)
         if not include_all_fields and isinstance(data, dict):
             data = {**data, "projects": _filter_fields(data.get("projects", []), COMMON_FIELDS["project"])}
         return _denormalize_response(data)
@@ -629,6 +779,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/projects/{project_id}", api_key)
+        data = self._add_project_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project"])
         return _denormalize_response(data)
@@ -640,6 +791,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post("/projects", api_key, json=payload)
+        data = self._add_project_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project"])
         return _denormalize_response(data)
@@ -652,6 +804,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.patch(f"/projects/{project_id}", api_key, json=payload)
+        data = self._add_project_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project"])
         return _denormalize_response(data)
@@ -666,6 +819,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post(f"/projects/{project_id}/archive", api_key)
+        data = self._add_project_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project"])
         return _denormalize_response(data)
@@ -677,6 +831,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post(f"/projects/{project_id}/restore", api_key)
+        data = self._add_project_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project"])
         return _denormalize_response(data)
@@ -690,6 +845,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/projects/{project_id}/threads", api_key, params={"limit": limit, "offset": offset})
+        data = self._add_thread_urls(data)
         if not include_all_fields:
             data = _filter_fields(data, COMMON_FIELDS["project_thread"])
         return _denormalize_response(data)
@@ -705,6 +861,7 @@ class DeerFlowClient:
     ) -> Any:
         params = {"offset": offset, "thread_limit": thread_limit, "file_limit": file_limit}
         data = await self.get(f"/projects/{project_id}/thread-files", api_key, params=params)
+        data = self._add_thread_file_urls(data)
         if not include_all_fields:
             data = _filter_thread_files(data)
         return _denormalize_response(data)
@@ -722,6 +879,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get(f"/projects/{project_id}/documents", api_key, params={"limit": limit, "offset": offset})
+        data = self._add_document_urls(data, project_id)
         if not include_all_fields and isinstance(data, dict):
             data = {
                 **data,
@@ -743,6 +901,7 @@ class DeerFlowClient:
             form["name"] = name
         files = {"file": (filename, content.encode("utf-8"), "application/octet-stream")}
         data = await self.post(f"/projects/{project_id}/documents", api_key, files=files, data=form)
+        data = self._add_document_urls(data, project_id)
         if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
             data = {
                 **data,
@@ -758,6 +917,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.post(f"/projects/{project_id}/documents/from-thread", api_key, json=payload)
+        data = self._add_document_urls(data, project_id)
         if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
             data = {
                 **data,
@@ -775,6 +935,8 @@ class DeerFlowClient:
         data = await self.post(
             f"/projects/{project_id}/documents/{document_id}/attach-to-thread/{thread_id}", api_key
         )
+        if isinstance(data, dict) and "artifact_url" in data:
+            data = {**data, "artifact_url": self._absolutize_artifact_url(data["artifact_url"])}
         return _denormalize_response(data)
 
     async def get_project_document_content(
@@ -825,6 +987,7 @@ class DeerFlowClient:
         include_all_fields: bool = False,
     ) -> Any:
         data = await self.get("/trash/documents", api_key, params={"limit": limit, "offset": offset})
+        data = self._add_trash_urls(data)
         if not include_all_fields and isinstance(data, dict):
             data = {
                 **data,
@@ -843,6 +1006,7 @@ class DeerFlowClient:
         if project_id:
             kwargs["json"] = {"project_id": project_id}
         data = await self.post(f"/trash/documents/{document_id}/restore", api_key, **kwargs)
+        data = self._add_document_urls(data, project_id)
         if not include_all_fields and isinstance(data, dict) and isinstance(data.get("document"), dict):
             data = {
                 **data,

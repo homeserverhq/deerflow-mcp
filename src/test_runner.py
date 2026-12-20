@@ -26,6 +26,7 @@ from toon_mcp import toon_to_json
 MCP_SERVER_PORT = os.environ.get("MCP_SERVER_PORT", "9724")
 API_KEY = os.environ.get("API_KEY", "dfp_7ltyBvlPrKBV6jH2XxZ630wPbSjJtJ1min4CsI9OeXk")
 MCP_URL = os.environ.get("MCP_URL", f"http://localhost:{MCP_SERVER_PORT}/mcp")
+PUBLIC_URL = os.environ.get("DEERFLOW_PUBLIC_URL", "https://deerflow.selfhostingbox.com").rstrip("/")
 
 # MCP_HEADERS contains ONLY the Authorization header.
 # Content-Type and Accept are added inside MCPSession.__init__ to base_headers.
@@ -302,6 +303,37 @@ def contains_item(field: str, value: Any):
     return _check
 
 
+def contains_item_with(identity_field: str, identity_value: Any, field: str, value: Any):
+    def _check(data: Any) -> Optional[str]:
+        items = get_list_items(data)
+        for item in items:
+            if isinstance(item, dict) and item.get(identity_field) == identity_value:
+                if item.get(field) == value:
+                    return None
+                return f"Item {identity_field}={identity_value!r}: expected {field}={value!r}, got {item.get(field)!r}"
+        return f"No item with {identity_field}={identity_value!r}; got {items[:3]}"
+    return _check
+
+
+def check_thread_files(thread_id: str, public_url: str):
+    def _check(data: Any) -> Optional[str]:
+        groups = get_list_items(data)
+        if not groups:
+            return "Expected at least one thread file group"
+        group = groups[0]
+        expected_url = f"{public_url}/workspace/chats/{thread_id}"
+        if group.get("url") != expected_url:
+            return f"Expected group url {expected_url!r}, got {group.get('url')!r}"
+        files = group.get("files") or []
+        if not files:
+            return "Expected at least one file in group"
+        for f in files:
+            if not isinstance(f, dict) or not str(f.get("artifact_url", "")).startswith(f"{public_url}/api/threads/"):
+                return f"Expected absolute public artifact_url, got {f!r}"
+        return None
+    return _check
+
+
 def check_eq(field: str, value: Any):
     def _check(data: Any) -> Optional[str]:
         actual = data.get(field) if isinstance(data, dict) else data
@@ -470,7 +502,7 @@ async def main():
             session, "C1 create_project", "create_project",
             {"name": project_name, "instructions": f"mcp preflight {rid}"},
             store_key="create_project",
-            check=check_eq("name", project_name),
+            check=check_true(lambda d: d.get("name") == project_name and str(d.get("url", "")).startswith(f"{PUBLIC_URL}/workspace/projects/")),
         )
         project_id = store["create_project"].get("id")
         log(f"  project_id={project_id}")
@@ -478,17 +510,17 @@ async def main():
         await run_test(
             session, "C2 get_project_by_id", "get_project_by_id",
             {"project_id": project_id},
-            check=check_eq("name", project_name),
+            check=check_true(lambda d: d.get("name") == project_name and d.get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "C3 list_all_projects", "list_all_projects",
             {"status": "active"},
-            check=contains_item("id", project_id),
+            check=contains_item_with("id", project_id, "url", f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "C4 update_project", "update_project",
             {"project_id": project_id, "name": project_name2, "instructions": "updated instructions"},
-            check=check_eq("name", project_name2),
+            check=check_true(lambda d: d.get("name") == project_name2 and d.get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "C5 list_all_project_documents", "list_all_project_documents",
@@ -504,7 +536,7 @@ async def main():
             session, "D1 create_thread", "create_thread",
             {"project_id": project_id},
             store_key="create_thread",
-            check=check_true(lambda d: bool(d.get("thread_id"))),
+            check=check_true(lambda d: bool(d.get("thread_id")) and str(d.get("url", "")).startswith(f"{PUBLIC_URL}/workspace/chats/")),
         )
         thread_id = store["create_thread"].get("thread_id")
         log(f"  thread_id={thread_id}")
@@ -512,11 +544,12 @@ async def main():
         await run_test(
             session, "D2 get_thread_by_id", "get_thread_by_id",
             {"thread_id": thread_id},
-            check=check_eq("thread_id", thread_id),
+            check=check_true(lambda d: d.get("thread_id") == thread_id and d.get("url") == f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D3 update_thread", "update_thread",
             {"thread_id": thread_id, "metadata": json.dumps({"mcp_test": rid, "deerflow_archived": False})},
+            check=check_true(lambda d: d.get("url") == f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D4 update_thread_state", "update_thread_state",
@@ -550,17 +583,17 @@ async def main():
         await run_test(
             session, "D10 list_project_threads", "list_project_threads",
             {"project_id": project_id},
-            check=contains_item("thread_id", thread_id),
+            check=contains_item_with("thread_id", thread_id, "url", f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D11 list_all_threads_search", "list_all_threads",
             {"query": thread_title},
-            check=contains_item("thread_id", thread_id),
+            check=contains_item_with("thread_id", thread_id, "url", f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D12 move_thread_out", "move_thread",
             {"thread_id": thread_id, "project_id": ""},
-            check=check_true(lambda d: (d.get("metadata") or {}).get("deerflow_project_id") is None and not d.get("project_id")),
+            check=check_true(lambda d: (d.get("metadata") or {}).get("deerflow_project_id") is None and not d.get("project_id") and d.get("url") == f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D12b get_thread_after_move_out", "get_thread_by_id",
@@ -570,7 +603,7 @@ async def main():
         await run_test(
             session, "D13 move_thread_in", "move_thread",
             {"thread_id": thread_id, "project_id": project_id},
-            check=check_true(lambda d: (d.get("metadata") or {}).get("deerflow_project_id") == project_id or d.get("project_id") == project_id),
+            check=check_true(lambda d: ((d.get("metadata") or {}).get("deerflow_project_id") == project_id or d.get("project_id") == project_id) and d.get("url") == f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D13b get_thread_after_move_in", "get_thread_by_id",
@@ -580,7 +613,7 @@ async def main():
         await run_test(
             session, "D14 list_all_threads_by_project", "list_all_threads",
             {"project_id": project_id},
-            check=contains_item("thread_id", thread_id),
+            check=contains_item_with("thread_id", thread_id, "url", f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
 
         log("\n=== Phase 3: Runs Tools (LLM-free paths) ===")
@@ -652,7 +685,7 @@ async def main():
             session, "F1 upload_project_document", "upload_project_document",
             {"project_id": project_id, "filename": doc_name, "content": doc_content},
             store_key="upload_doc",
-            check=check_true(lambda d: bool(d.get("document", {}).get("id"))),
+            check=check_true(lambda d: bool(d.get("document", {}).get("id")) and d.get("document", {}).get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         doc_id = store["upload_doc"]["document"]["id"]
         log(f"  doc_id={doc_id}")
@@ -660,7 +693,7 @@ async def main():
         await run_test(
             session, "F2 list_all_project_documents_has_doc", "list_all_project_documents",
             {"project_id": project_id},
-            check=contains_item("id", doc_id),
+            check=contains_item_with("id", doc_id, "url", f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "F3 get_project_document_content", "get_project_document_content",
@@ -674,17 +707,17 @@ async def main():
         await run_test(
             session, "F5 list_all_trash_documents_has_doc", "list_all_trash_documents",
             {"limit": 1000},
-            check=contains_item("id", doc_id),
+            check=contains_item_with("id", doc_id, "url", f"{PUBLIC_URL}/workspace/trash"),
         )
         await run_test(
             session, "F6 restore_trash_document", "restore_trash_document",
             {"document_id": doc_id, "project_id": project_id},
-            check=check_true(lambda d: d.get("outcome") in ("restored", "merged") and bool(d.get("document", {}).get("id"))),
+            check=check_true(lambda d: d.get("outcome") in ("restored", "merged") and bool(d.get("document", {}).get("id")) and d.get("document", {}).get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "F7 list_all_project_documents_restored", "list_all_project_documents",
             {"project_id": project_id},
-            check=contains_item("id", doc_id),
+            check=contains_item_with("id", doc_id, "url", f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "F8 delete_project_document_by_id_again", "delete_project_document_by_id",
@@ -706,7 +739,7 @@ async def main():
             session, "F11 attach_project_document_to_thread", "attach_project_document_to_thread",
             {"project_id": project_id, "document_id": attach_doc_id, "thread_id": thread_id},
             store_key="attach",
-            check=check_true(lambda d: bool(d.get("filename"))),
+            check=check_true(lambda d: bool(d.get("filename")) and str(d.get("artifact_url", "")).startswith(f"{PUBLIC_URL}/api/threads/")),
         )
         attach_filename = store["attach"].get("filename")
         log(f"  attached filename={attach_filename}")
@@ -714,19 +747,19 @@ async def main():
         await run_test(
             session, "F12 list_project_thread_files_has_file", "list_project_thread_files",
             {"project_id": project_id},
-            check=check_true(lambda d: len(get_list_items(d)) >= 1),
+            check=check_thread_files(thread_id, PUBLIC_URL),
         )
         await run_test_with_store(
             session, "F13 promote_thread_file_to_shelf", "promote_thread_file_to_shelf",
             {"project_id": project_id, "thread_id": thread_id, "kind": "upload", "name": attach_filename},
             store_key="promoted",
-            check=check_true(lambda d: bool(d.get("document", {}).get("id"))),
+            check=check_true(lambda d: bool(d.get("document", {}).get("id")) and d.get("document", {}).get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         promoted_doc_id = store["promoted"]["document"]["id"]
         await run_test(
             session, "F14 list_all_project_documents_has_promoted", "list_all_project_documents",
             {"project_id": project_id},
-            check=contains_item("id", promoted_doc_id),
+            check=contains_item_with("id", promoted_doc_id, "url", f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         # Promotion of the attached thread file is a content-dedup hit on the
         # same shelf document (identical bytes), so promoted_doc_id == attach_doc_id.
@@ -770,12 +803,12 @@ async def main():
         await run_test(
             session, "G1 archive_project", "archive_project",
             {"project_id": project_id},
-            check=check_eq("status", "archived"),
+            check=check_true(lambda d: d.get("status") == "archived" and d.get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "G2 restore_project", "restore_project",
             {"project_id": project_id},
-            check=check_eq("status", "active"),
+            check=check_true(lambda d: d.get("status") == "active" and d.get("url") == f"{PUBLIC_URL}/workspace/projects/{project_id}"),
         )
         await run_test(
             session, "G3 delete_thread_by_id", "delete_thread_by_id",
