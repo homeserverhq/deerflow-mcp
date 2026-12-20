@@ -124,6 +124,7 @@ class CreateRunParam(BaseModel):
     multitask_strategy: Literal["reject", "interrupt", "rollback"] = "reject"
     on_disconnect: Literal["cancel", "continue"] = "cancel"
     conversation_references: list[str] = Field(default_factory=list)
+    recursion_limit: int = 1000
 
 
 class CreateProjectParam(BaseModel):
@@ -556,6 +557,7 @@ async def create_run(
     multitask_strategy: Literal["reject", "interrupt", "rollback"] = "reject",
     on_disconnect: Literal["cancel", "continue"] = "cancel",
     conversation_references: list[str] = [],
+    recursion_limit: int = 1000,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Start a background agent run on a thread and immediately return its run ID.
@@ -570,6 +572,7 @@ async def create_run(
         multitask_strategy: Concurrency strategy when a run is already active: "reject", "interrupt", or "rollback". Defaults to "reject".
         on_disconnect: Behaviour on SSE disconnect: "cancel" or "continue". Defaults to "cancel".
         conversation_references: Optional list of thread IDs or chat URLs readable during this run. Defaults to empty list.
+        recursion_limit: Super-step budget for this run. Defaults to 1000.
     """
     input_obj = input.model_dump(exclude_unset=True, exclude_none=True)
     params = CreateRunParam(
@@ -580,11 +583,13 @@ async def create_run(
         multitask_strategy=multitask_strategy,
         on_disconnect=on_disconnect,
         conversation_references=conversation_references,
+        recursion_limit=recursion_limit,
     )
     payload: dict[str, Any] = {
         "input": params.input,
         "multitask_strategy": params.multitask_strategy,
         "on_disconnect": params.on_disconnect,
+        "config": {"recursion_limit": params.recursion_limit},
     }
     if params.assistant_id:
         payload["assistant_id"] = params.assistant_id

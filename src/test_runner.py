@@ -672,7 +672,7 @@ async def main():
         )
         await run_expect_error(
             session, "E12 create_run_missing_thread", "create_run",
-            {"thread_id": missing_thread, "input": {"messages": [{"role": "user", "content": "noop"}]}},
+            {"thread_id": missing_thread, "input": {"messages": [{"role": "user", "content": "noop"}]}, "recursion_limit": 250},
             expect="not found",
         )
         await run_expect_error(
