@@ -1,4 +1,3 @@
-import json
 import os
 import sys
 from contextvars import ContextVar
@@ -6,7 +5,7 @@ from typing import Any, Literal, Optional
 
 from fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from toon_mcp import json_to_toon
 
 from .client import DeerFlowClient
@@ -55,17 +54,6 @@ def get_user_token() -> Optional[str]:
     return _current_user_token.get()
 
 
-def _parse_json_object(value: str, field: str) -> dict[str, Any]:
-    """Parse a JSON object string supplied for an object-typed API field."""
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{field} must be a valid JSON object: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{field} must be a JSON object, got {type(parsed).__name__}")
-    return parsed
-
-
 # =============================================================================
 # Pydantic Contract Models
 # =============================================================================
@@ -73,6 +61,24 @@ def _parse_json_object(value: str, field: str) -> dict[str, Any]:
 # They are NOT exposed as tool parameters — tools accept individual keyword
 # arguments and construct these models internally. Field names match the
 # DeerFlow API request body keys exactly.
+
+class RunMessage(BaseModel):
+    """One chat message in a run input."""
+    model_config = ConfigDict(extra="allow")
+    role: str = Field(description="Message role, e.g. user")
+    content: str = Field(description="Message text")
+
+
+class RunInput(BaseModel):
+    """Graph input for a run: object containing a messages array."""
+    model_config = ConfigDict(extra="allow")
+    messages: list[RunMessage] = Field(description="Messages to send to the agent")
+
+
+class JsonObject(BaseModel):
+    """Free-form JSON object."""
+    model_config = ConfigDict(extra="allow")
+
 
 class CreateThreadParam(BaseModel):
     thread_id: str = ""
@@ -236,16 +242,16 @@ async def create_thread(
 )
 async def update_thread(
     thread_id: str,
-    metadata: str,
+    metadata: JsonObject,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Update thread metadata by merging the supplied metadata object.
 
     Args:
         thread_id: The unique ID of the thread to update.
-        metadata: JSON object merged into the thread metadata (existing keys are kept unless overwritten). Format: flat JSON object of metadata keys to values. Example: {"deerflow_archived": true} archives the thread; {"deerflow_archived": false, "custom_key": "value"} unarchives and sets metadata.
+        metadata: Object merged into the thread metadata (existing keys are kept unless overwritten); keys are arbitrary metadata names. Example: {"deerflow_archived": true} archives the thread; {"deerflow_archived": false, "custom_key": "value"} unarchives the thread and sets custom_key. The "deerflow_archived" value must be a boolean.
     """
-    metadata_obj = _parse_json_object(metadata, "metadata")
+    metadata_obj = metadata.model_dump(exclude_unset=True, exclude_none=True)
     params = UpdateThreadParam(thread_id=thread_id, metadata=metadata_obj)
     return await get_client().update_thread(
         params.thread_id,
@@ -295,7 +301,7 @@ async def get_thread_state(
 )
 async def update_thread_state(
     thread_id: str,
-    values: str,
+    values: JsonObject,
     checkpoint_id: str = "",
     as_node: str = "",
     ctx: Context = None,
@@ -304,11 +310,11 @@ async def update_thread_state(
 
     Args:
         thread_id: The unique ID of the thread to update.
-        values: JSON object of state channel values to merge into the thread state. Format: flat JSON object mapping channel names to values. Example: {"title": "Quarterly review notes"} updates the thread title; {"title": "New title"} is the common case.
+        values: Object of state channel values to merge into the thread state, mapping channel names to values. Example: {"title": "New thread title"} updates the title shown in thread lists; {"title": "Quarterly review notes"} sets a custom title. Other keys are passed to the thread state as channel values.
         checkpoint_id: Optional checkpoint ID to branch the update from. Empty uses the current checkpoint.
         as_node: Optional graph node name recorded as the writer (defaults to "manual_state_update"). Empty uses the server default.
     """
-    values_obj = _parse_json_object(values, "values")
+    values_obj = values.model_dump(exclude_unset=True, exclude_none=True)
     params = UpdateThreadStateParam(
         thread_id=thread_id, values=values_obj, checkpoint_id=checkpoint_id, as_node=as_node
     )
@@ -544,7 +550,7 @@ async def get_run_by_id(
 )
 async def create_run(
     thread_id: str,
-    input: str,
+    input: RunInput,
     assistant_id: str = "",
     checkpoint_id: str = "",
     multitask_strategy: Literal["reject", "interrupt", "rollback"] = "reject",
@@ -558,14 +564,14 @@ async def create_run(
 
     Args:
         thread_id: The thread to run on.
-        input: JSON object passed as the graph input. Format: {"messages": [{"role": "user", "content": "<message text>"}]}. Example: {"messages": [{"role": "user", "content": "Summarize the latest report"}]}. The content string is the user message sent to the agent.
+        input: Graph input object containing a "messages" array; each message has a "role" (use "user" for the human message) and "content" (the message text). Example: {"messages": [{"role": "user", "content": "Summarize the latest report"}]}. Additional top-level or per-message keys are passed through to the agent input.
         assistant_id: Optional agent/assistant name to run (e.g. "lead_agent"). Empty uses the thread's bound assistant or the default.
         checkpoint_id: Optional checkpoint ID to resume from. Empty starts a new run.
         multitask_strategy: Concurrency strategy when a run is already active: "reject", "interrupt", or "rollback". Defaults to "reject".
         on_disconnect: Behaviour on SSE disconnect: "cancel" or "continue". Defaults to "cancel".
         conversation_references: Optional list of thread IDs or chat URLs readable during this run. Defaults to empty list.
     """
-    input_obj = _parse_json_object(input, "input")
+    input_obj = input.model_dump(exclude_unset=True, exclude_none=True)
     params = CreateRunParam(
         thread_id=thread_id,
         input=input_obj,

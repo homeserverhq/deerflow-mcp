@@ -548,12 +548,12 @@ async def main():
         )
         await run_test(
             session, "D3 update_thread", "update_thread",
-            {"thread_id": thread_id, "metadata": json.dumps({"mcp_test": rid, "deerflow_archived": False})},
+            {"thread_id": thread_id, "metadata": {"mcp_test": rid, "deerflow_archived": False}},
             check=check_true(lambda d: d.get("url") == f"{PUBLIC_URL}/workspace/chats/{thread_id}"),
         )
         await run_test(
             session, "D4 update_thread_state", "update_thread_state",
-            {"thread_id": thread_id, "values": json.dumps({"title": thread_title})},
+            {"thread_id": thread_id, "values": {"title": thread_title}},
             check=check_true(lambda d: d.get("values", {}).get("title") == thread_title),
         )
         await run_test(
@@ -672,7 +672,7 @@ async def main():
         )
         await run_expect_error(
             session, "E12 create_run_missing_thread", "create_run",
-            {"thread_id": missing_thread, "input": json.dumps({"messages": [{"role": "user", "content": "noop"}]})},
+            {"thread_id": missing_thread, "input": {"messages": [{"role": "user", "content": "noop"}]}},
             expect="not found",
         )
         await run_expect_error(
