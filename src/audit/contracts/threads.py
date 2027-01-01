@@ -181,8 +181,10 @@ def threads_lifecycle(sc: Scenario) -> None:
     require(bool(find_item(project_search, "thread_id", thread_id)),
             "moved thread missing from list_all_threads project filter")
 
+    missing_message = f"missing-message-{sc.run.run_id}"
+    sc.allow(missing_message)
     sc.expect_error("branch missing message", "branch_thread", {
-        "thread_id": thread_id, "message_id": f"missing-message-{sc.run.run_id}",
+        "thread_id": thread_id, "message_id": missing_message,
     }, contains=("not found", "branched", "turn", "404", "400"))
 
     deleted = as_dict(sc.call("delete thread", "delete_thread_by_id", {

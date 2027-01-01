@@ -6,8 +6,8 @@ import datetime as dt
 
 from toon_mcp import json_to_toon
 
-from .expect import is_date_only, is_iso_datetime
-from .mcp_client import _parse_sse, decode_value
+from .expect import check_list_projection, is_date_only, is_iso_datetime
+from .mcp_client import AuditError, _parse_sse, decode_value
 
 
 def check_toon() -> None:
@@ -28,11 +28,17 @@ def check_sse() -> None:
     assert messages[0]["result"]["ok"] is True
 
 
-def check_pagination_shape() -> None:
-    envelope = {"items": [], "page": 1, "per_page": 50, "total": 0, "total_pages": 0}
-    for key in ("items", "page", "per_page", "total", "total_pages"):
-        assert key in envelope
-    assert envelope["page"] == 1 and envelope["per_page"] > 0
+def check_projection_helper() -> None:
+    base = [{"id": "fixture-1", "name": "fixture"}]
+    expanded = [{"id": "fixture-1", "name": "fixture", "extra": "detail"}]
+    check_list_projection(base, base, False, "selftest-equal")
+    try:
+        check_list_projection(base, expanded, False, "selftest-leak")
+    except AuditError:
+        pass
+    else:
+        raise AssertionError("check_list_projection accepted a projection leak")
+    check_list_projection(base, expanded, True, "selftest-expansion")
 
 
 def check_dates() -> None:
@@ -49,7 +55,7 @@ def check_dates() -> None:
 def main() -> int:
     check_toon()
     check_sse()
-    check_pagination_shape()
+    check_projection_helper()
     check_dates()
     print("audit selftest: OK")
     return 0

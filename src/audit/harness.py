@@ -18,11 +18,28 @@ MUTATING_PREFIXES = (
     "scan_", "run_", "create_", "upload_", "copy_", "link_", "unlink_",
     "replace_", "duplicate_", "reorder_", "export_", "hide_", "show_",
     "unshare_", "clear_", "purge_", "cancel_", "attach_", "promote_",
+    "move_", "archive_", "branch_",
 )
 TARGET_KEYS = {
     "id", "ids", "thread_id", "project_id", "document_id", "run_id",
-    "message_id", "human_message_id", "task_id",
+    "message_id", "message_ids", "human_message_id", "task_id",
 }
+CLEANUP_BENIGN_NEEDLES = (
+    "404", "not found", "does not exist", "already deleted",
+)
+
+
+def mutating_tool_names(tools: list[dict[str, Any]]) -> set[str]:
+    """Tool names whose annotations declare readOnlyHint=False."""
+    names: set[str] = set()
+    for tool in tools:
+        name = str(tool.get("name") or "")
+        annotations = tool.get("annotations") or {}
+        if name and annotations.get("readOnlyHint") is False:
+            names.add(name)
+    return names
+
+
 IMPLICIT_SCOPE_TOOLS: set[str] = set()
 
 
@@ -62,6 +79,7 @@ class Run:
         self.adapter = adapter
         self.domains = domains
         self.run_id = run_id or uuid.uuid4().hex[:8]
+        self._mutating_tools: set[str] | None = None
         self.results: list[Result] = []
         self.failures = 0
         self.skips = 0
@@ -77,6 +95,14 @@ class Run:
     @property
     def client(self) -> AuditClient:
         return self.clients["primary"]
+
+    def is_mutating_tool(self, tool: str) -> bool:
+        if self._mutating_tools is None:
+            try:
+                self._mutating_tools = mutating_tool_names(self.client.tools())
+            except Exception:
+                self._mutating_tools = set()
+        return tool in self._mutating_tools or tool.startswith(MUTATING_PREFIXES)
 
     def own(self, *values: Any) -> str:
         first = ""
@@ -186,10 +212,7 @@ class Scenario:
                 if call.is_error:
                     benign = any(
                         needle in call.error.lower()
-                        for needle in (
-                            "404", "not found", "not exist", "does not exist",
-                            "already deleted", "400", "bad request", "422",
-                        )
+                        for needle in CLEANUP_BENIGN_NEEDLES
                     )
                     if not benign:
                         self._record(f"cleanup {tool}", tool, "FAIL", call.error,
@@ -214,7 +237,7 @@ class Scenario:
         return targets
 
     def _guard(self, tool: str, args: dict[str, Any]) -> None:
-        if not tool.startswith(MUTATING_PREFIXES):
+        if not self.run.is_mutating_tool(tool):
             return
         for target in self._collect_targets(args):
             if not target:
