@@ -30,10 +30,10 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `DEERFLOW_BASE_URL` | Yes | Docker-internal URL of the DeerFlow API (e.g. `http://deerflow-gateway:8001`) |
+| `DEERFLOW_PUBLIC_URL` | Yes | External client-facing URL of your DeerFlow instance (e.g. `https://deerflow.example.com`). When set, certain tools apply this base URL to the response. Falls back to `DEERFLOW_BASE_URL` if unset. |
 | `MCP_SERVER_PORT` | Yes | Port number the MCP server listens on |
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |
-| `DEERFLOW_PUBLIC_URL` | No | External-facing URL of your DeerFlow instance (e.g. `https://deerflow.example.com`). When set, generated URL fields and artifact URLs use this base instead of the internal `DEERFLOW_BASE_URL`. Falls back to `DEERFLOW_BASE_URL` if unset. |
 
 ## 📦 Installation & Local Development
 
@@ -45,6 +45,7 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
 3. Run the server:
    ```bash
    export DEERFLOW_BASE_URL=http://deerflow-gateway:8001
+   export DEERFLOW_PUBLIC_URL=https://deerflow.example.com
    export MCP_SERVER_PORT=80
    python -m src.main
    ```
@@ -57,6 +58,7 @@ Build and run the server using Docker:
 docker build -t deerflow-mcp:latest .
 docker run -d --name deerflow-mcp \
     -e DEERFLOW_BASE_URL="http://deerflow-gateway:8001" \
+    -e DEERFLOW_PUBLIC_URL="https://deerflow.example.com" \
     -e MCP_SERVER_PORT=80 \
     deerflow-mcp:latest
 ```
@@ -123,9 +125,11 @@ The server implements 46 MCP tools organized into the following categories:
 - `get_project_document_content` — Get the content of a project document
 - `delete_project_document_by_id` — Delete a project document by ID (moves to trash)
 
-### 🗑️ Trash & System (5 tools)
+### 🗑️ Trash (4 tools)
 - `list_all_trash_documents` — List all trashed project documents
 - `restore_trash_document` — Restore a trashed document
 - `purge_trash_document` — Permanently purge a trashed document
 - `empty_trash` — Permanently purge all trashed documents
-- `check_server_status` — Check system status
+
+### ⚙️ System (1 tool)
+- `check_server_status` — Check DeerFlow gateway health
