@@ -17,7 +17,7 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
 - **⚡ TOON Optimization** — Bulk list responses are automatically compressed
   using TOON (Token-Optimized Object Notation) to reduce token consumption
   and maximize context window efficiency.
-- **⚡ Efficient Gets** — GET responses return only commonly used fields by
+- **🚀 Efficient Gets** — GET responses return only commonly used fields by
   default. Full objects are available via an `include_all_fields` flag.
 - **🧪 Comprehensive Testing** — 69 automated tests covering all tool domains,
   run via the test runner pipeline.
@@ -30,7 +30,7 @@ DeerFlow backend API. It exposes **46 MCP tools** covering **6 resource domains*
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `DEERFLOW_BASE_URL` | Yes | Docker-internal URL of the DeerFlow API (e.g. `http://deerflow-gateway:8001`) |
-| `DEERFLOW_PUBLIC_URL` | Yes | Public origin used for client-facing URLs (e.g. `https://deerflow.example.com`); defaults to `DEERFLOW_BASE_URL` when unset |
+| `DEERFLOW_PUBLIC_URL` | Yes | External client-facing URL of your DeerFlow instance (e.g. `https://deerflow.example.com`). When set, certain tools apply this base URL to the response. Falls back to `DEERFLOW_BASE_URL` if unset. |
 | `MCP_SERVER_PORT` | Yes | Port number the MCP server listens on |
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |
