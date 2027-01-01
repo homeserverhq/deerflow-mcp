@@ -3,7 +3,7 @@ import datetime as dt
 import os
 import re
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -110,30 +110,39 @@ def _filter_thread_files(data: Any) -> Any:
 
 
 # =============================================================================
-# Datetime helpers (boilerplate per spec — no covered endpoint takes a datetime)
+# Datetime helpers (Section 3I)
 # =============================================================================
 
-def _normalize_datetime(value: str) -> str:
-    """Validate and convert ISO 8601 datetime with explicit UTC offset."""
-    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$', value):
-        parsed = dt.datetime.fromisoformat(value)
-        parsed = parsed.astimezone(dt.timezone.utc)
-        return parsed.strftime('%Y-%m-%d %H:%M:%S')
-    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', value):
+_ISO_DATETIME_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)$'
+)
+_RESPONSE_DATETIME_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$'
+)
+
+
+def _parse_iso_datetime(value: str) -> dt.datetime:
+    if not isinstance(value, str) or not _ISO_DATETIME_RE.match(value):
         raise ValueError(
             f"Invalid datetime: {value}. Timezone offset is required. "
             "Must use format: 2026-06-22T15:00:00-04:00"
         )
-    return value
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _normalize_datetime(value: str) -> str:
+    """Validate ISO 8601 input with an explicit offset and return canonical UTC ISO 8601."""
+    return _parse_iso_datetime(value).astimezone(dt.timezone.utc).isoformat()
 
 
 def _denormalize_datetime(value: str) -> str:
-    """Convert UTC storage format back to ISO 8601 with timezone offset."""
-    if re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$', value):
-        parsed = dt.datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+    """Return timestamps as canonical ISO 8601 UTC with an explicit +00:00 offset."""
+    if not _RESPONSE_DATETIME_RE.match(value):
+        return value
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.strftime('%Y-%m-%dT%H:%M:%S+00:00')
-    return value
+    return parsed.astimezone(dt.timezone.utc).isoformat()
 
 
 def _denormalize_response(data: Any) -> Any:
@@ -156,6 +165,12 @@ class DeerFlowAPIError(Exception):
         super().__init__(f"DeerFlow API error {status_code}: {detail}")
 
 
+def _validate_http_url(value: str, name: str) -> None:
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{name} must be an http(s) URL with a host, got: {value}")
+
+
 class DeerFlowClient:
     """Client for DeerFlow API with auth passthrough."""
 
@@ -166,13 +181,17 @@ class DeerFlowClient:
                 "DeerFlow URL required. Set DEERFLOW_BASE_URL env var "
                 "or pass base_url."
             )
+        _validate_http_url(raw, "DEERFLOW_BASE_URL")
         # DEERFLOW_BASE_URL is the gateway root (e.g. http://deerflow-gateway:8001).
         # All DeerFlow API routes live under /api; tolerate a base URL that
         # already carries the /api suffix so both forms work.
         self.root_url = raw[:-4] if raw.endswith("/api") else raw
         self.base_url = f"{self.root_url}/api"
         # Public-facing URL used for generated links; falls back to the gateway root.
-        self.public_url = os.getenv("DEERFLOW_PUBLIC_URL", "").strip().rstrip("/") or self.root_url
+        public_url = os.getenv("DEERFLOW_PUBLIC_URL", "").strip().rstrip("/")
+        if public_url:
+            _validate_http_url(public_url, "DEERFLOW_PUBLIC_URL")
+        self.public_url = public_url or self.root_url
 
     # -------------------------------------------------------------------------
     # Public URL helpers
@@ -306,13 +325,6 @@ class DeerFlowClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
-
-    def _normalize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Validate datetime strings in a request payload."""
-        return {
-            k: _normalize_datetime(v) if isinstance(v, str) else v
-            for k, v in payload.items()
-        }
 
     async def request(
         self,
@@ -573,7 +585,7 @@ class DeerFlowClient:
     ) -> Any:
         params: dict[str, Any] = {"limit": limit}
         if before_created_at:
-            params["before_created_at"] = before_created_at
+            params["before_created_at"] = _normalize_datetime(before_created_at)
         if before_run_id:
             params["before_run_id"] = before_run_id
         data = await self.get(f"/threads/{thread_id}/runs/page", api_key, params=params)
@@ -605,7 +617,7 @@ class DeerFlowClient:
         api_key: Optional[str] = None,
         include_all_fields: bool = False,
     ) -> Any:
-        data = await self.post(f"/threads/{thread_id}/runs", api_key, json=self._normalize_payload(payload))
+        data = await self.post(f"/threads/{thread_id}/runs", api_key, json=payload)
         data = self._add_run_urls(data)
         if not include_all_fields:
             data = _filter_run(data)

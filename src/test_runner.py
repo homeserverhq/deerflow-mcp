@@ -24,9 +24,12 @@ import httpx
 from toon_mcp import toon_to_json
 
 MCP_SERVER_PORT = os.environ.get("MCP_SERVER_PORT", "9724")
-API_KEY = os.environ.get("API_KEY", "dfp_7ltyBvlPrKBV6jH2XxZ630wPbSjJtJ1min4CsI9OeXk")
-MCP_URL = os.environ.get("MCP_URL", f"http://localhost:{MCP_SERVER_PORT}/mcp")
-PUBLIC_URL = os.environ.get("DEERFLOW_PUBLIC_URL", "https://deerflow.selfhostingbox.com").rstrip("/")
+MCP_HOST = os.environ.get("MCP_HOST", "localhost")
+MCP_URL = os.environ.get("MCP_URL", f"http://{MCP_HOST}:{MCP_SERVER_PORT}/mcp")
+API_KEY = os.environ.get("API_KEY", "")
+DEERFLOW_BASE_URL = os.environ.get("DEERFLOW_BASE_URL", "")
+DEERFLOW_PUBLIC_URL = os.environ.get("DEERFLOW_PUBLIC_URL", "")
+PUBLIC_URL = (DEERFLOW_PUBLIC_URL or DEERFLOW_BASE_URL).rstrip("/")
 
 # MCP_HEADERS contains ONLY the Authorization header.
 # Content-Type and Accept are added inside MCPSession.__init__ to base_headers.

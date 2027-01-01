@@ -2,6 +2,7 @@ import os
 import sys
 from contextvars import ContextVar
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 
 from fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
@@ -75,9 +76,22 @@ class RunInput(BaseModel):
     messages: list[RunMessage] = Field(description="Messages to send to the agent")
 
 
-class JsonObject(BaseModel):
-    """Free-form JSON object."""
+class ThreadMetadataUpdate(BaseModel):
+    """Metadata fields merged into a thread."""
     model_config = ConfigDict(extra="allow")
+    deerflow_archived: Optional[bool] = Field(
+        default=None,
+        description="Archive flag for the thread; true archives, false unarchives. The \"deerflow_archived\" value must be a boolean.",
+    )
+
+
+class ThreadStateValues(BaseModel):
+    """State channel values merged into a thread."""
+    model_config = ConfigDict(extra="allow")
+    title: Optional[str] = Field(
+        default=None,
+        description="New thread title to store in the thread state.",
+    )
 
 
 class CreateThreadParam(BaseModel):
@@ -243,14 +257,16 @@ async def create_thread(
 )
 async def update_thread(
     thread_id: str,
-    metadata: JsonObject,
+    metadata: ThreadMetadataUpdate,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Update thread metadata by merging the supplied metadata object.
 
     Args:
         thread_id: The unique ID of the thread to update.
-        metadata: Object merged into the thread metadata (existing keys are kept unless overwritten); keys are arbitrary metadata names. Example: {"deerflow_archived": true} archives the thread; {"deerflow_archived": false, "custom_key": "value"} unarchives the thread and sets custom_key. The "deerflow_archived" value must be a boolean.
+        metadata: Object merged into the thread metadata (existing keys are kept unless overwritten). Example: {"deerflow_archived": true} archives the thread; {"deerflow_archived": false, "custom_key": "value"} unarchives the thread and sets custom_key. Each object field:
+            - deerflow_archived (bool): Archive flag for the thread; true archives, false unarchives. The "deerflow_archived" value must be a boolean.
+            Additional keys are arbitrary metadata names passed through to the thread metadata.
     """
     metadata_obj = metadata.model_dump(exclude_unset=True, exclude_none=True)
     params = UpdateThreadParam(thread_id=thread_id, metadata=metadata_obj)
@@ -263,7 +279,7 @@ async def update_thread(
 
 
 @mcp.tool(
-    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Thread By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Thread By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_thread_by_id(
     thread_id: str,
@@ -302,7 +318,7 @@ async def get_thread_state(
 )
 async def update_thread_state(
     thread_id: str,
-    values: JsonObject,
+    values: ThreadStateValues,
     checkpoint_id: str = "",
     as_node: str = "",
     ctx: Context = None,
@@ -311,7 +327,9 @@ async def update_thread_state(
 
     Args:
         thread_id: The unique ID of the thread to update.
-        values: Object of state channel values to merge into the thread state, mapping channel names to values. Example: {"title": "New thread title"} updates the title shown in thread lists; {"title": "Quarterly review notes"} sets a custom title. Other keys are passed to the thread state as channel values.
+        values: Object of state channel values to merge into the thread state. Example: {"title": "Quarterly review notes"} updates the title shown in thread lists. Each object field:
+            - title (str): New thread title to store in the thread state.
+            Additional keys are passed to the thread state as channel values.
         checkpoint_id: Optional checkpoint ID to branch the update from. Empty uses the current checkpoint.
         as_node: Optional graph node name recorded as the writer (defaults to "manual_state_update"). Empty uses the server default.
     """
@@ -352,7 +370,7 @@ async def get_thread_history(
         limit=limit,
         before=before,
         api_key=get_user_token(),
-        include_all_fields=include_all_fields,
+        include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     return {"items": json_to_toon(data)}
 
@@ -427,7 +445,7 @@ async def set_thread_goal(
 
 
 @mcp.tool(
-    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Clear Thread Goal", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Clear Thread Goal", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 )
 async def clear_thread_goal(
     thread_id: str,
@@ -505,7 +523,7 @@ async def list_runs_page(
     Args:
         thread_id: The unique ID of the thread.
         limit: Maximum number of runs in the page. Defaults to 50.
-        before_created_at: Cursor timestamp from the previous page (provide together with before_run_id). Empty means first page.
+        before_created_at: Cursor timestamp from the previous page. ISO 8601 format (2026-06-22T15:00:00-04:00). Provide together with before_run_id; empty means first page.
         before_run_id: Cursor run ID from the previous page (provide together with before_created_at). Empty means first page.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
@@ -566,7 +584,10 @@ async def create_run(
 
     Args:
         thread_id: The thread to run on.
-        input: Graph input object containing a "messages" array; each message has a "role" (use "user" for the human message) and "content" (the message text). Example: {"messages": [{"role": "user", "content": "Summarize the latest report"}]}. Additional top-level or per-message keys are passed through to the agent input.
+        input: Graph input for a run. Example: {"messages": [{"role": "user", "content": "Summarize the latest report"}]}. Additional top-level or per-message keys are passed through to the agent input. Each object field:
+            - messages (list[RunMessage]): Messages to send to the agent. Each message object has:
+                - role (str): Message role, e.g. user
+                - content (str): Message text
         assistant_id: Optional agent/assistant name to run (e.g. "lead_agent"). Empty uses the thread's bound assistant or the default.
         checkpoint_id: Optional checkpoint ID to resume from. Empty starts a new run.
         multitask_strategy: Concurrency strategy when a run is already active: "reject", "interrupt", or "rollback". Defaults to "reject".
@@ -654,7 +675,7 @@ async def list_run_messages(
         before_seq=before_seq,
         after_seq=after_seq,
         api_key=get_user_token(),
-        include_all_fields=include_all_fields,
+        include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     return {
         "items": json_to_toon(data.get("data", [])),
@@ -688,7 +709,7 @@ async def list_run_messages_by_run_id(
         before_seq=before_seq,
         after_seq=after_seq,
         api_key=get_user_token(),
-        include_all_fields=include_all_fields,
+        include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     return {
         "items": json_to_toon(data.get("data", [])),
@@ -728,7 +749,7 @@ async def list_run_events(
         limit=limit,
         after_seq=after_seq,
         api_key=get_user_token(),
-        include_all_fields=include_all_fields,
+        include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     return {"items": json_to_toon(data)}
 
@@ -928,7 +949,7 @@ async def update_project(
 
 
 @mcp.tool(
-    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Project By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Project By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_project_by_id(
     project_id: str,
@@ -1178,7 +1199,7 @@ async def get_project_document_content(
 
 
 @mcp.tool(
-    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Project Document By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "deerflow"}, annotations=ToolAnnotations(title="Delete Project Document By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_project_document_by_id(
     project_id: str,
@@ -1252,7 +1273,7 @@ async def restore_trash_document(
 
 
 @mcp.tool(
-    tags={"advanced", "deerflow"}, annotations=ToolAnnotations(title="Purge Trash Document", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"advanced", "deerflow"}, annotations=ToolAnnotations(title="Purge Trash Document", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def purge_trash_document(
     document_id: str,
@@ -1291,12 +1312,29 @@ async def check_server_status(ctx: Context = None) -> dict[str, Any]:
 # Entry Point
 # =============================================================================
 
+def _validate_origin_url(value: str, name: str) -> None:
+    """Validate that an env URL is an http(s) origin with a host."""
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        print(
+            f"ERROR: {name} must be an http(s) URL with a host, got: {value}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def main():
     """Run the MCP server."""
-    if not os.getenv("DEERFLOW_BASE_URL"):
+    base_url = os.getenv("DEERFLOW_BASE_URL", "").strip()
+    if not base_url:
         print("ERROR: DEERFLOW_BASE_URL environment variable is required", file=sys.stderr)
         print("Example: export DEERFLOW_BASE_URL=http://deerflow-gateway:8001", file=sys.stderr)
         sys.exit(1)
+    _validate_origin_url(base_url, "DEERFLOW_BASE_URL")
+
+    public_url = os.getenv("DEERFLOW_PUBLIC_URL", "").strip()
+    if public_url:
+        _validate_origin_url(public_url, "DEERFLOW_PUBLIC_URL")
 
     port_env = os.getenv("MCP_SERVER_PORT")
     if not port_env:
@@ -1305,7 +1343,20 @@ def main():
         sys.exit(1)
 
     host = "0.0.0.0"
-    port = int(port_env)
+    try:
+        port = int(port_env)
+    except ValueError:
+        print(
+            f"ERROR: MCP_SERVER_PORT must be an integer between 1 and 65535, got: {port_env}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not 1 <= port <= 65535:
+        print(
+            f"ERROR: MCP_SERVER_PORT must be between 1 and 65535, got: {port}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     path = "/mcp"
     if IS_STATEFUL:
         app = mcp.http_app(path=path)
